@@ -1,0 +1,356 @@
+import { resolve, sep } from "node:path";
+import { stat } from "node:fs/promises";
+
+type OrderStatus = "new" | "cooking" | "ready" | "done";
+
+interface MenuItem {
+  id: string;
+  name: string;
+  category: string;
+  price: number; // integer INR
+  description: string;
+  icon: "chai" | "coffee" | "snack" | "noodles" | "roll" | "sandwich" | "sweet";
+  soldOut?: boolean;
+}
+
+interface OrderItem {
+  itemId: string;
+  name: string;
+  price: number;
+  qty: number;
+}
+
+interface Order {
+  id: string;
+  token: number;
+  name: string;
+  note: string;
+  items: OrderItem[];
+  total: number;
+  status: OrderStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface ServerState {
+  menu: MenuItem[];
+  orders: Order[];
+  stats: {
+    activeCount: number;
+    totalOrders: number;
+    revenue: number;
+  };
+}
+
+const MENU: MenuItem[] = [
+  { id: "masala-chai", name: "Cutting Masala Chai", category: "Hot Beverages", price: 20, description: "Ginger, cardamom & crushed tea leaves", icon: "chai" },
+  { id: "filter-coffee", name: "South Filter Coffee", category: "Hot Beverages", price: 35, description: "Frothed decoction with warm milk", icon: "coffee" },
+  { id: "samosa-plate", name: "Punjabi Samosa (2 pcs)", category: "Quick Bites", price: 30, description: "Crisp pastry with mint & tamarind chutney", icon: "snack" },
+  { id: "vada-pav", name: "Butter Vada Pav", category: "Quick Bites", price: 35, description: "Spiced potato fritter & dry garlic chutney", icon: "snack" },
+  { id: "masala-maggi", name: "Double Masala Maggi", category: "Quick Bites", price: 50, description: "Steaming noodles with veggies & butter", icon: "noodles" },
+  { id: "bun-maska", name: "Irani Bun Maska", category: "Quick Bites", price: 30, description: "Soft toasted bun with salted butter", icon: "sandwich", soldOut: true },
+  { id: "paneer-roll", name: "Paneer Tikka Roll", category: "Meals & Rolls", price: 95, description: "Charred paneer wrapped in flaky paratha", icon: "roll" },
+  { id: "cheese-toast", name: "Bombay Cheese Grill", category: "Meals & Rolls", price: 80, description: "Layered veg sandwich with melted cheddar", icon: "sandwich" },
+  { id: "cold-coffee", name: "Thick Cold Coffee", category: "Cold & Sweet", price: 65, description: "Blended espresso, milk & cocoa dust", icon: "coffee" },
+  { id: "choco-brownie", name: "Walnut Fudge Brownie", category: "Cold & Sweet", price: 60, description: "Warm dark chocolate square", icon: "sweet", soldOut: true },
+];
+
+const MENU_BY_ID = new Map(MENU.map((item) => [item.id, item]));
+
+const NEXT_STATUS: Record<OrderStatus, OrderStatus | null> = {
+  new: "cooking",
+  cooking: "ready",
+  ready: "done",
+  done: null,
+};
+
+const orders: Order[] = [];
+let nextToken = 101;
+let orderSeq = 1;
+
+const PUBLIC_DIR = resolve(import.meta.dir, "public");
+const encoder = new TextEncoder();
+const sseClients = new Set<ReadableStreamDefaultController<Uint8Array>>();
+
+function getState(): ServerState {
+  const activeOrders = orders.filter((o) => o.status !== "done");
+  const revenue = orders.reduce((sum, o) => sum + o.total, 0);
+  return {
+    menu: MENU,
+    orders: activeOrders,
+    stats: {
+      activeCount: activeOrders.length,
+      totalOrders: orders.length,
+      revenue,
+    },
+  };
+}
+
+function formatSseEvent(event: string, data: unknown): Uint8Array {
+  return encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+}
+
+function broadcastState(): void {
+  const payload = formatSseEvent("state", getState());
+  for (const controller of sseClients) {
+    try {
+      controller.enqueue(payload);
+    } catch {
+      sseClients.delete(controller);
+    }
+  }
+}
+
+function json(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "Content-Type": "application/json; charset=utf-8" },
+  });
+}
+
+function resolveStaticPath(pathname: string): string | null {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return null;
+  }
+  if (decoded.includes("\0")) return null;
+
+  const rel =
+    decoded === "/"
+      ? "index.html"
+      : decoded === "/board"
+        ? "board.html"
+        : decoded.replace(/^\/+/, "");
+
+  const fullPath = resolve(PUBLIC_DIR, rel);
+  if (!fullPath.startsWith(PUBLIC_DIR + sep)) return null;
+  return fullPath;
+}
+
+async function handleCreateOrder(req: Request): Promise<Response> {
+  let body: unknown;
+  try {
+    body = await req.json();
+  } catch {
+    return json({ error: "Invalid JSON body." }, 400);
+  }
+
+  if (!body || typeof body !== "object") {
+    return json({ error: "Request body must be an object." }, 400);
+  }
+
+  const { name, note, items } = body as Record<string, unknown>;
+
+  if (typeof name !== "string" || name.trim().length === 0) {
+    return json({ error: "Name is required." }, 400);
+  }
+  const cleanName = name.trim();
+  if (cleanName.length > 60) {
+    return json({ error: "Name must be 60 characters or fewer." }, 400);
+  }
+
+  let cleanNote = "";
+  if (note !== undefined && note !== null) {
+    if (typeof note !== "string") {
+      return json({ error: "Note must be a string." }, 400);
+    }
+    cleanNote = note.trim();
+    if (cleanNote.length > 160) {
+      return json({ error: "Note must be 160 characters or fewer." }, 400);
+    }
+  }
+
+  if (!Array.isArray(items) || items.length === 0) {
+    return json({ error: "At least one menu item is required." }, 400);
+  }
+
+  // Merge duplicate itemIds and validate quantities (1..20)
+  const qtyById = new Map<string, number>();
+  for (const entry of items) {
+    if (!entry || typeof entry !== "object") {
+      return json({ error: "Each item must be an object." }, 400);
+    }
+    const { itemId, qty } = entry as Record<string, unknown>;
+    if (typeof itemId !== "string" || !MENU_BY_ID.has(itemId)) {
+      return json({ error: `Unknown menu item: ${String(itemId)}` }, 400);
+    }
+    const menuItem = MENU_BY_ID.get(itemId)!;
+    if (menuItem.soldOut) {
+      return json({ error: `${menuItem.name} is currently sold out.` }, 400);
+    }
+    if (typeof qty !== "number" || !Number.isInteger(qty) || qty < 1 || qty > 20) {
+      return json({ error: `Quantity for ${menuItem.name} must be an integer between 1 and 20.` }, 400);
+    }
+    const combined = (qtyById.get(itemId) ?? 0) + qty;
+    if (combined > 20) {
+      return json({ error: `Total quantity for ${menuItem.name} cannot exceed 20.` }, 400);
+    }
+    qtyById.set(itemId, combined);
+  }
+
+  const orderItems: OrderItem[] = [];
+  let total = 0;
+  for (const [itemId, qty] of qtyById) {
+    const menuItem = MENU_BY_ID.get(itemId)!;
+    orderItems.push({
+      itemId: menuItem.id,
+      name: menuItem.name,
+      price: menuItem.price,
+      qty,
+    });
+    total += menuItem.price * qty;
+  }
+
+  const now = new Date().toISOString();
+  const order: Order = {
+    id: `ord_${orderSeq++}`,
+    token: nextToken++,
+    name: cleanName,
+    note: cleanNote,
+    items: orderItems,
+    total,
+    status: "new",
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  orders.push(order);
+  broadcastState();
+  return json({ order }, 201);
+}
+
+async function handleStatusUpdate(req: Request, id: string): Promise<Response> {
+  const order = orders.find((o) => o.id === id);
+  if (!order) {
+    return json({ error: "Order not found." }, 404);
+  }
+
+  let body: unknown;
+  try {
+    body = await req.json();
+  } catch {
+    return json({ error: "Invalid JSON body." }, 400);
+  }
+
+  const next = (body as Record<string, unknown> | null)?.status;
+  const expected = NEXT_STATUS[order.status];
+
+  if (typeof next !== "string" || next !== expected) {
+    return json(
+      {
+        error: expected
+          ? `Invalid status transition: '${order.status}' can only move to '${expected}'.`
+          : `Order is already '${order.status}' and cannot be updated.`,
+      },
+      400,
+    );
+  }
+
+  order.status = next as OrderStatus;
+  order.updatedAt = new Date().toISOString();
+  broadcastState();
+  return json({ order });
+}
+
+function handleStream(req: Request): Response {
+  let activeController: ReadableStreamDefaultController<Uint8Array> | null = null;
+  let heartbeat: ReturnType<typeof setInterval> | null = null;
+
+  const cleanup = () => {
+    if (heartbeat) {
+      clearInterval(heartbeat);
+      heartbeat = null;
+    }
+    if (activeController) {
+      sseClients.delete(activeController);
+      activeController = null;
+    }
+  };
+
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      activeController = controller;
+      sseClients.add(controller);
+      controller.enqueue(formatSseEvent("state", getState()));
+
+      heartbeat = setInterval(() => {
+        try {
+          controller.enqueue(encoder.encode(": keepalive\n\n"));
+        } catch {
+          cleanup();
+        }
+      }, 20_000);
+
+      req.signal.addEventListener("abort", cleanup);
+    },
+    cancel() {
+      cleanup();
+    },
+  });
+
+  return new Response(stream, {
+    headers: {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+    },
+  });
+}
+
+const PORT = Number(process.env.PORT) || 3000;
+
+const server = Bun.serve({
+  hostname: "127.0.0.1",
+  port: PORT,
+  idleTimeout: 0, // Required so Bun doesn't close long-lived SSE connections
+  async fetch(req) {
+    const url = new URL(req.url);
+    const { pathname } = url;
+
+    if (req.method === "GET" && pathname === "/api/orders") {
+      return json(getState());
+    }
+
+    if (req.method === "POST" && pathname === "/api/orders") {
+      return handleCreateOrder(req);
+    }
+
+    const statusMatch = pathname.match(/^\/api\/orders\/([^/]+)\/status$/);
+    if (req.method === "POST" && statusMatch) {
+      return handleStatusUpdate(req, decodeURIComponent(statusMatch[1]));
+    }
+
+    if (req.method === "GET" && pathname === "/api/stream") {
+      return handleStream(req);
+    }
+
+    if (pathname.startsWith("/api/")) {
+      return json({ error: "Not found." }, 404);
+    }
+
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      return new Response("Method Not Allowed", { status: 405 });
+    }
+
+    const filePath = resolveStaticPath(pathname);
+    if (!filePath) {
+      return new Response("Forbidden", { status: 403 });
+    }
+
+    try {
+      const info = await stat(filePath);
+      if (!info.isFile()) {
+        return new Response("Not Found", { status: 404 });
+      }
+      return new Response(Bun.file(filePath));
+    } catch {
+      return new Response("Not Found", { status: 404 });
+    }
+  },
+});
+
+console.log(`Canteen server running at http://${server.hostname}:${server.port}`);
+console.log(`  Student app:   http://${server.hostname}:${server.port}/`);
+console.log(`  Kitchen board: http://${server.hostname}:${server.port}/board`);
